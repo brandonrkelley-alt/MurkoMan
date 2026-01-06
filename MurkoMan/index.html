@@ -1,0 +1,1244 @@
+<!doctype html><html><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Fortiline Waterworks 8-bit (Prototype)</title>
+<style>
+:root{color-scheme:dark}html,body{height:100%;margin:0;background:#0b1020;font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif}
+.wrap{height:100%;display:grid;place-items:center}
+.hud{width:min(960px,96vw);display:flex;justify-content:space-between;align-items:center;margin:10px 0 8px;color:#d7e2ff;font-size:12px;opacity:.95;user-select:none}
+.left{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.pill{padding:4px 8px;border:1px solid rgba(215,226,255,.22);border-radius:999px;background:rgba(255,255,255,.05)}
+.bar{height:10px;width:140px;border:1px solid rgba(215,226,255,.22);border-radius:999px;overflow:hidden;background:rgba(255,255,255,.05)}
+.bar>i{display:block;height:100%;width:50%;background:rgba(215,226,255,.75)}
+canvas{width:min(960px,96vw);aspect-ratio:16/9;image-rendering:pixelated;image-rendering:crisp-edges;border-radius:16px;box-shadow:0 20px 80px rgba(0,0,0,.45);border:1px solid rgba(215,226,255,.16);background:#081021}
+.help{width:min(960px,96vw);margin-top:10px;color:rgba(215,226,255,.75);font-size:12px;line-height:1.45;user-select:none}
+.kbd{display:inline-block;padding:1px 6px;border-radius:6px;border:1px solid rgba(215,226,255,.25);background:rgba(255,255,255,.06)}
+</style></head><body><div class="wrap">
+<div class="hud"><div class="left">
+<span class="pill" id="roomName">Room: —</span>
+<span class="pill" id="musicState">Music: Off</span>
+<span class="pill" id="hintState">Press <span class="kbd">M</span> to start music</span></div><div class="right" style="display:flex;gap:10px;align-items:center"><span>HP</span><span class="bar"><i id="hpBar"></i></span><span>EN</span><span class="bar"><i id="enBar"></i></span></div></div>
+<canvas id="game" width="320" height="180"></canvas>
+<div class="help">Controls: <span class="kbd">←</span><span class="kbd">→</span> Move • <span class="kbd">Z</span> Jump • <span class="kbd">X</span> Shoot • <span class="kbd">C</span> Slide • <span class="kbd">↑</span>/<span class="kbd">↓</span> Ladders • <span class="kbd">M</span> Music • <span class="kbd">R</span> Restart • <span class="kbd">Esc</span> Pause</div></div>
+<script>
+(()=>{ 'use strict';
+
+// --- Game flow state (declared early; var is hoisted so handlers can reference safely) ---
+var gameState = 'title'; // 'title' | 'play' | 'boss_intro' | 'win'
+
+const W=320,H=180,T=16,GR=1000,JV=320,RA=1400,RM=130,FR=1400;
+const PLAYER_SCALE=0.10; // slightly larger
+const SCALE_BY_ACT={idle:1,run:1,shoot_run:1,shoot_stand:1,jump:1,slide:1.05,ladder_idle:1,climb:1};
+const Cam={x:0,y:0};
+const c=document.getElementById('game'),g=c.getContext('2d');g.imageSmoothingEnabled=false;
+const rn=document.getElementById('roomName'),ms=document.getElementById('musicState'),hs=document.getElementById('hintState'),hb=document.getElementById('hpBar'),eb=document.getElementById('enBar');
+addEventListener('error',(ev)=>{try{
+  g.clearRect(0,0,W,H);g.fillStyle='#0b1020';g.fillRect(0,0,W,H);
+  g.fillStyle='rgba(215,226,255,.95)';g.font='10px monospace';
+  g.fillText('JS ERROR (open console):',8,18);
+  g.fillText(String(ev.message||ev.error||'Unknown'),8,34);
+}catch{} });
+
+
+/* Music (simple 8-bit techno/lofi) */
+const Music=(()=>{
+  let ac=null, master=null, mode='off', t=0, timer=null;
+  const bpm=132;
+  const stepDur=60/bpm/4; // 16th
+  const stageSeq=[
+    // 64-step Mega Man-ish melody (semitone offsets from C3)
+    0,7,10,7,  0,7,12,7,  0,5,10,5,  0,7,10,7,
+    2,9,12,9,  2,9,14,9,  2,7,12,7,  2,9,12,9,
+    5,12,15,12, 5,12,17,12, 5,10,15,10, 5,12,15,12,
+    0,7,10,7,  0,7,12,7,  0,5,10,5,  0,7,10,7
+  ];
+  const bossSeq=[0,0,7,7, 10,10,7,5, 0,0,12,12, 10,7,5,3];
+  const introSeq=[
+    // Upbeat intro jingle (64 steps)
+    0,4,7,12,  7,4,0,-5,
+    0,4,7,12,  14,12,7,4,
+    2,6,9,14,  9,6,2,-3,
+    2,6,9,14,  16,14,9,6,
+    7,11,14,19, 14,11,7,2,
+    5,9,12,17,  12,9,5,0,
+    0,4,7,12,  7,4,0,-5,
+    -5,-1,2,7,  2,-1,-5,-12
+  ];
+  function ensure(){
+    if(ac) return;
+    ac=new (window.AudioContext||window.webkitAudioContext)();
+    master=ac.createGain();
+    master.gain.value=0.13;
+    master.connect(ac.destination);
+    // resume on first gesture
+    const resume=()=>{ if(ac && ac.state!=='running') ac.resume(); window.removeEventListener('pointerdown',resume); window.removeEventListener('keydown',resume); };
+    window.addEventListener('pointerdown',resume,{once:true});
+    window.addEventListener('keydown',resume,{once:true});
+  }
+  function osc(type,freq,when,dur,gain){
+    const o=ac.createOscillator(), g=ac.createGain();
+    o.type=type; o.frequency.setValueAtTime(freq,when);
+    g.gain.setValueAtTime(0,when);
+    g.gain.linearRampToValueAtTime(gain,when+0.005);
+    g.gain.exponentialRampToValueAtTime(0.0001,when+dur);
+    o.connect(g); g.connect(master);
+    o.start(when); o.stop(when+dur+0.02);
+  }
+  function noise(when,dur,gain){
+    const buf=ac.createBuffer(1,Math.floor(ac.sampleRate*dur),ac.sampleRate);
+    const data=buf.getChannelData(0);
+    for(let i=0;i<data.length;i++) data[i]=(Math.random()*2-1);
+    const src=ac.createBufferSource(); src.buffer=buf;
+    const g=ac.createGain();
+    g.gain.setValueAtTime(gain,when);
+    g.gain.exponentialRampToValueAtTime(0.0001,when+dur);
+    src.connect(g); g.connect(master);
+    src.start(when); src.stop(when+dur+0.02);
+  }
+  const base=130.81; // C3
+  function step(){
+    if(!ac||mode==='off') return;
+    const now=ac.currentTime;
+    const seq = (mode==='boss')?bossSeq:(mode==='intro'?introSeq:stageSeq);
+    const i = (t%seq.length);
+    const n = seq[i];
+    const f = base*Math.pow(2,n/12);
+
+    // --- Melody / Harmony (Mega Man-ish) ---
+    // Lead
+    osc('square',f,now,stepDur*0.92,0.16);
+
+    // Harmony: a third above on off-beats for sparkle
+    if(mode!=='boss' && (t%4===2 || t%8===5)){
+      const h = base*Math.pow(2,(n+4)/12);
+      osc('square',h,now,stepDur*0.55,0.07);
+    }
+
+    // Bass every 2 steps, an octave down
+    if(t%2===0) osc('triangle',f/2,now,stepDur*1.9,0.11);
+
+    // --- Drums ---
+    // Hi-hat noise
+    if(t%2===1) noise(now,stepDur*0.28,0.035);
+
+    // Kick thump
+    if(t%4===0) osc('square',55,now,stepDur*0.22,0.12);
+
+    // Snare-ish noise on 2 & 4 (8th grid)
+    if(t%8===4){
+      noise(now,stepDur*0.35,0.06);
+      osc('triangle',180,now,stepDur*0.12,0.04);
+    }
+
+    t++;
+  }
+  function start(kind){
+    ensure();
+    mode=kind;
+    t=0;
+    // slightly different mix per mode
+    if(master){ master.gain.value = (kind==='intro')?0.11:0.10; }
+    if(timer) clearInterval(timer);
+    timer=setInterval(step, stepDur*1000);
+  }
+  function stop(){
+    mode='off';
+    if(timer) clearInterval(timer), timer=null;
+  }
+  function toggle(){
+    if(mode==='off') start('stage'); else stop();
+  }
+  function setBoss(on){
+    if(mode==='off') return;
+    const want= on?'boss':'stage';
+    if(mode!==want) start(want);
+  }
+  return {toggle,start,stop,setBoss,getMode:()=>mode};
+})()
+
+// Boss music (MP3)
+const bossTrack=new Audio('Seizure of Power.mp3');
+bossTrack.loop=true; bossTrack.volume=0.6;
+let musicEnabled=true;
+function applyMusic(){
+  try{
+    if(!musicEnabled){ bossTrack.pause(); Music.stop(); return; }
+    if(gameState==='title'){
+      bossTrack.pause();
+      Music.start('intro');
+      return;
+    }
+    if(R && R.music==='boss'){
+      Music.stop();
+      const seek=7.0;
+      const seekAndPlay=()=>{ try{ bossTrack.currentTime=Math.min(seek, Math.max(0,(bossTrack.duration||seek))); }catch(e){} bossTrack.play().catch(()=>{}); };
+      if(isFinite(bossTrack.duration) && bossTrack.duration>0) seekAndPlay();
+      else { bossTrack.addEventListener('loadedmetadata', seekAndPlay, {once:true}); seekAndPlay(); }
+    } else {
+      bossTrack.pause();
+      Music.start('stage');
+    }
+  }catch(e){}
+}
+;
+
+
+/* SFX (WebAudio) */
+const SFX=(()=>{
+  let ac=null, master=null;
+  function ensure(){
+    if(ac) return;
+    ac=new (window.AudioContext||window.webkitAudioContext)();
+    master=ac.createGain(); master.gain.value=0.25; master.connect(ac.destination);
+    const resume=()=>{ if(ac && ac.state!=='running') ac.resume().catch(()=>{}); };
+    addEventListener('pointerdown',resume,{once:true});
+    addEventListener('keydown',resume,{once:true});
+  }
+  function beep(freq,dur,vol,type){
+    ensure();
+    const t=ac.currentTime;
+    const o=ac.createOscillator(), g=ac.createGain();
+    o.type=type||'square';
+    o.frequency.setValueAtTime(freq,t);
+    g.gain.setValueAtTime(0,t);
+    g.gain.linearRampToValueAtTime(vol||0.22,t+0.004);
+    g.gain.exponentialRampToValueAtTime(0.0001,t+dur);
+    o.connect(g); g.connect(master);
+    o.start(t); o.stop(t+dur+0.02);
+  }
+  function noise(dur,vol){
+    ensure();
+    const t=ac.currentTime;
+    const n=Math.max(1,(ac.sampleRate*dur)|0);
+    const buf=ac.createBuffer(1,n,ac.sampleRate);
+    const d=buf.getChannelData(0);
+    for(let i=0;i<n;i++){
+      const k=1-(i/n);
+      d[i]=(Math.random()*2-1)*(vol||0.35)*k;
+    }
+    const src=ac.createBufferSource(); src.buffer=buf;
+    const g=ac.createGain();
+    g.gain.setValueAtTime(0.0001,t);
+    g.gain.linearRampToValueAtTime(1,t+0.002);
+    g.gain.exponentialRampToValueAtTime(0.0001,t+dur);
+    src.connect(g); g.connect(master);
+    src.start(t); src.stop(t+dur+0.02);
+  }
+  return {
+    shoot:()=>{ beep(880,0.06,0.20,'square'); beep(660,0.07,0.16,'square'); },
+    hit:()=>{ noise(0.05,0.28); },
+    jump:()=>{ beep(440,0.05,0.18,'square'); beep(660,0.06,0.14,'square'); },
+    slide:()=>{ beep(220,0.04,0.16,'triangle'); noise(0.04,0.12); }
+  };
+})();
+/* Input */
+const keys=new Map(),pressed=new Map();
+const km={left:['ArrowLeft','a','A'],right:['ArrowRight','d','D'],up:['ArrowUp','w','W'],down:['ArrowDown','s','S'],
+jump:['z','Z',' '],shoot:['x','X'],slide:['c','C'],music:['m','M'],restart:['r','R'],pause:['Escape']};
+const isDown=a=>(km[a]||[]).some(k=>keys.get(k));
+const wasPressed=a=>{for(const k of (km[a]||[])){if(pressed.get(k)){pressed.set(k,false);return true;}}return false;};
+addEventListener('keydown',e=>{
+  // edge-trigger
+  if(!keys.get(e.key)) pressed.set(e.key,true);
+  keys.set(e.key,true);
+
+  // Title screen: SPACE starts the game
+  if((e.key===' '||e.code==='Space') && gameState==='title'){
+    e.preventDefault();
+    gameState='play';
+    resetRoom(true);
+    applyMusic();
+    return;
+  }
+
+  // stop browser from stealing keys we use
+  if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' '].includes(e.key)) e.preventDefault();
+  if(e.key==='m'||e.key==='M'||e.key==='r'||e.key==='R') e.preventDefault();
+
+  // immediate hotkeys (more reliable)
+  if(e.key==='m'||e.key==='M'){ musicEnabled=!musicEnabled; applyMusic(); }
+  if(e.key==='r'||e.key==='R'){ resetRoom(true); }
+  if(e.key==='Escape'){ paused=!paused; e.preventDefault(); }
+},{passive:false});
+addEventListener('keyup',e=>keys.set(e.key,false));
+
+/* Helpers */
+
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v)),lerp=(a,b,t)=>a+(b-a)*t;
+const over=(a,b)=>a.x<b.x+b.w&&a.x+a.w>b.x&&a.y<b.y+b.h&&a.y+a.h>b.y;
+
+// Camera: pixel-perfect snapping + zoom (camera-relative scaling)
+function setCameraTargetZoom(act){
+}
+function updateCamera(dt){
+  // Follow player (rooms are currently screen-sized, but this keeps it future-proof)
+  const worldW = R.map.c*T, worldH = R.map.r*T;
+  const tx = clamp((P.x+P.w/2) - W/2, 0, Math.max(0, worldW - W));
+  const ty = clamp((P.y+P.h/2) - H/2, 0, Math.max(0, worldH - H));
+  Cam.x = Math.round(tx);
+  Cam.y = Math.round(ty);
+}
+function beginWorld(){
+  // No camera zoom (less jarring). Still snap translation for crisp pixels.
+  const ox = Math.round(-Cam.x);
+  const oy = Math.round(-Cam.y);
+  g.setTransform(1,0,0,1,ox,oy);
+}
+function endWorld(){ g.setTransform(1,0,0,1,0,0); }
+
+
+/* Sprite sheet trim + foot anchor */
+const S={img:new Image(),ok:false,cols:5,rows:4,cellW:0,cellH:0,cell:0,trim:null,src:'player.png'};
+
+// Title screen background
+const TITLE_BG = new Image();
+TITLE_BG.src = 'ChatGPT Image May 21, 2025, 01_21_43 PM.png';
+
+const BS={img:new Image(),ok:false,cols:6,rows:4,cellW:0,cellH:0,src:'boss.png'};
+BS.img.onload=()=>{BS.ok=true;BS.cellW=Math.floor(BS.img.width/BS.cols);BS.cellH=Math.floor(BS.img.height/BS.rows);};
+const GFX={valve:new Image(),leech:new Image(),gear:new Image(),heart:new Image(),energy:new Image()};
+GFX.valve.src='enemy_valve.png';GFX.leech.src='enemy_leech.png';GFX.gear.src='enemy_gear.png';GFX.heart.src='pickup_heart.png';GFX.energy.src='pickup_energy.png';
+
+BS.img.src=BS.src;
+S.img.onload=()=>{
+  S.ok=true;
+  S.cellW=Math.floor(S.img.width/S.cols);
+  S.cellH=Math.floor(S.img.height/S.rows);
+  // authoritative frame size (keeps all helpers consistent)
+  S.cell=S.cellW;
+  computeTrim();
+};
+S.img.onerror=()=>{S.ok=false;};
+S.img.src=S.src;
+const FRAMES={
+  idle:[[0,0]],
+  run:[[1,0],[2,0],[3,0],[4,0]],
+  jump:[[1,3]],
+  walljump:[[0,2]],
+  slide:[[1,2]],
+  ladder_idle:[[0,0]],
+  climb:[[1,0],[2,0]],
+  // Shoot frames are spread across row 1 and row 2 in the source sheet.
+  shoot_stand:[[3,1],[4,1],[2,2],[3,2]],
+  shoot_run:[[3,1],[4,1],[2,2],[3,2]]
+};
+let curAct='idle';
+function computeTrim(){
+  if(!S.ok) return;
+  const cw=S.cellW, ch=S.cellH;
+
+  // Some hosting setups (or file:// with cross-origin assets) can taint the canvas and make getImageData throw.
+  // Trimming is optional — if we can't read pixels, we fall back to full-cell drawing with a simple foot anchor.
+  const oc=document.createElement('canvas'); oc.width=S.img.width; oc.height=S.img.height;
+  const x2=oc.getContext('2d'); x2.imageSmoothingEnabled=false;
+  try{
+    x2.drawImage(S.img,0,0);
+  }catch(e){
+    S.trim=null;
+    return;
+  }
+
+  const trims=[];
+  try{
+    for(let r=0;r<S.rows;r++) for(let c0=0;c0<S.cols;c0++){
+      const sx=c0*cw, sy=r*ch;
+      const dat=x2.getImageData(sx,sy,cw,ch).data;
+
+      let minX=cw, minY=ch, maxX=-1, maxY=-1;
+      for(let y=0;y<ch;y++) for(let x=0;x<cw;x++){
+        const a=dat[(y*cw+x)*4+3];
+        if(a>10){
+          if(x<minX) minX=x;
+          if(y<minY) minY=y;
+          if(x>maxX) maxX=x;
+          if(y>maxY) maxY=y;
+        }
+      }
+
+      if(maxX<0){
+        trims.push({empty:1,cx:cw/2,by:ch});
+      }else{
+        trims.push({
+          empty:0,
+          x:minX, y:minY,
+          w:maxX-minX+1,
+          h:maxY-minY+1,
+          cx:(minX+maxX+1)/2,
+          by:(maxY+1)
+        });
+      }
+    }
+    S.trim=trims;
+  }catch(e){
+    // If getImageData fails due to a tainted canvas, disable trimming.
+    S.trim=null;
+  }
+}
+function spr(col,row,footX,footY,scale,flip){
+  if(!S.ok) return false;
+  col=clamp(col,0,S.cols-1); row=clamp(row,0,S.rows-1);
+
+  const cw=S.cellW, ch=S.cellH;
+  const idx = row*S.cols + col;
+  const tr = (S.trim && S.trim[idx]) ? S.trim[idx] : null;
+
+  // If we have trim info, draw the trimmed bounds and anchor the sprite's "foot" (bottom of visible pixels)
+  // to (footX, footY) so animation doesn't bob/cut.
+  let sx=col*cw, sy=row*ch, sw=cw, sh=ch;
+  let ax=cw/2, ay=ch; // anchor within the source rect
+  if(tr && !tr.empty){
+    sx += tr.x; sy += tr.y; sw = tr.w; sh = tr.h;
+    ax = tr.cx; ay = tr.by;
+  }
+
+  const dw=Math.round(sw*scale), dh=Math.round(sh*scale);
+  // place so that (ax,ay) in source lands exactly on (footX,footY) in world
+  let dx=Math.round(footX - ax*scale);
+  let dy=Math.round(footY - ay*scale);
+
+  g.save(); g.imageSmoothingEnabled=false;
+  if(flip){ g.translate(dx+dw,dy); g.scale(-1,1); dx=0; dy=0; }
+  g.drawImage(S.img, sx,sy,sw,sh, dx,dy,dw,dh);
+  g.restore();
+  return true;
+}
+// Raw (non-trimmed) cell draw — useful when your sprite spans multiple grid cells.
+function drawCellRaw(col,row,dx,dy,dw,dh,flip){
+  if(!S.ok) return false;
+  col=clamp(col,0,S.cols-1); row=clamp(row,0,S.rows-1);
+  const sx=col*S.cellW, sy=row*S.cellH;
+  g.save(); g.imageSmoothingEnabled=false;
+  if(flip){ g.translate(dx+dw,dy); g.scale(-1,1); dx=0; dy=0; }
+  g.drawImage(S.img,sx,sy,S.cellW,S.cellH,dx,dy,dw,dh);
+  g.restore();
+  return true;
+}
+// Stacked two-cell frame (top at (col,row), bottom at (col,row+1)).
+function drawCellStack(col,rowTop,footX,footY,scale,flip){
+  const dw=Math.round(S.cellW*scale);
+  const half=Math.round(S.cellH*scale);
+  const dx=Math.round(footX - dw/2);
+  const dy=Math.round(footY - half*2);
+  const ok1=drawCellRaw(col,rowTop,dx,dy,dw,half,flip);
+  const ok2=drawCellRaw(col,rowTop+1,dx,dy+half,dw,half,flip);
+  return ok1||ok2;
+}
+
+
+
+/* Rooms / tiles */
+function parse(raw){const r=raw.length,c0=raw[0].length,t=new Uint8Array(r*c0);
+  for(let y=0;y<r;y++)for(let x0=0;x0<c0;x0++){const ch=raw[y][x0];t[y*c0+x0]=ch=='#'?1:ch=='H'?2:ch=='~'?3:ch=='D'?4:0;}
+  return{r,c:c0,t};
+}
+const solid=t=>t==1||t==4,lad=t=>t==2,haz=t=>t==3;
+const ROOMS=[
+ {id:"Start Basin",music:"normal",map:parse([
+  "....................",
+  "....................",
+  "....................",
+  "....................",
+  "....................",
+  "....................",
+  "....................",
+  "....................",
+  ".............H......",
+  "#######....###H..###",
+  "####################",
+ ]),sp:{p:{x:32,y:112},c:[{"k": "hp", "x": 160, "y": 96}, {"k": "en", "x": 224, "y": 96}],e:[{"k": "valve", "x": 160, "y": 128}, {"k": "leech", "x": 224, "y": 128}]},ex:{"right": 1}},
+ {id:"Lower Galleries",music:"normal",map:parse([
+  "......H.............",
+  "......H.............",
+  "......H.............",
+  "......H.....####....",
+  "......H.....#.......",
+  "......H.....#.......",
+  "......H.....#.......",
+  "......H.....#.......",
+  "......H.....#.......",
+  "####..H.....#..#####",
+  "####################",
+ ]),sp:{p:{x:32,y:112},c:[{"k": "hp", "x": 128, "y": 32}],e:[{"k": "gear", "x": 192, "y": 112}, {"k": "valve", "x": 272, "y": 144}]},ex:{"left": 0, "up": 2}},
+ {id:"Lift Shaft",music:"normal",map:parse([
+  "......H.............",
+  "......H.............",
+  "......H.............",
+  "......H.............",
+  "......H.............",
+  "......H.............",
+  "......H.............",
+  "......H.............",
+  "......H.............",
+  "......H.............",
+  "######H#############",
+ ]),sp:{p:{x:80,y:112},c:[{"k": "en", "x": 192, "y": 64}],e:[{"k": "leech", "x": 144, "y": 96}, {"k": "leech", "x": 144, "y": 48}]},ex:{"down": 1, "up": 3}},
+ {id:"Upper Conduit",music:"normal",map:parse([
+  "....................",
+  "....................",
+  "....#####...........",
+  "....................",
+  ".............#####..",
+  "....................",
+  "....................",
+  "..####..............",
+  "....................",
+  "####....######....##",
+  "####################",
+ ]),sp:{p:{x:32,y:96},c:[{"k": "hp", "x": 240, "y": 48}],e:[{"k": "gear", "x": 128, "y": 96}, {"k": "valve", "x": 240, "y": 96}]},ex:{"down": 2, "right": 4}},
+ {id:"Sky Intake",music:"normal",map:parse([
+  "....................",
+  "....................",
+  "....................",
+  ".........####.......",
+  "....................",
+  "....####............",
+  "....................",
+  "............####....",
+  "....................",
+  "####....######....##",
+  "####################",
+ ]),sp:{p:{x:32,y:96},c:[{"k": "en", "x": 144, "y": 32}],e:[{"k": "valve", "x": 192, "y": 128}, {"k": "gear", "x": 256, "y": 128}]},ex:{"left": 3, "right": 5}},
+ {id:"Pre-Boss Tunnel",music:"normal",map:parse([
+  "....................",
+  "....................",
+  "....................",
+  "....................",
+  "....############....",
+  "....................",
+  "....................",
+  "....................",
+  "....................",
+  "####....######....##",
+  "####################",
+ ]),sp:{p:{x:32,y:96},c:[{"k": "hp", "x": 160, "y": 32}],e:[{"k": "leech", "x": 160, "y": 128}, {"k": "gear", "x": 224, "y": 112}]},ex:{"left": 4, "right": 6}},
+ {id:"AS400 Arena",music:"boss",boss:true,map:parse([
+  "#..................#",
+  "#..................#",
+  "#..................#",
+  "#..................#",
+  "#..................#",
+  "#..................#",
+  "#..................#",
+  "#..................#",
+  "#..................#",
+  "#...############...#",
+  "####################",
+ ]),sp:{p:{x:32,y:96},c:[],e:[]},ex:{"left": 5}}
+];
+
+
+let ri=0,R=ROOMS[ri],paused=false,at=0;
+const P={x:0,y:0,w:12,h:14,vx:0,vy:0,f:1,g:false,lad:false,ll:false,jg:0,st:0,scd:0,inv:0,hp:20,hpm:20,en:12,enm:12,wt:0,wd:0,tr:0,rcd:0,wj:0};
+let bossScenePhase=2; let bossSceneT=0; let winT=0;
+
+const C=[],B=[],E=[]; 
+
+function tAt(m,tx,ty,ent){
+  if(ty<0) return (ent===P && R.ex && R.ex.up!=null)?0:1;
+  if(ty>=m.r) return (ent===P && R.ex && R.ex.down!=null)?0:1;
+  if(tx<0) return (ent===P && R.ex && R.ex.left!=null)?0:1;
+  if(tx>=m.c) return (ent===P && R.ex && R.ex.right!=null)?0:1;
+  return m.t[ty*m.c+tx];
+}
+
+let Boss=null;
+function resetRoom(keep=true){
+  const s=R.sp.p;P.x=s.x;P.y=s.y;P.vx=P.vy=0;P.g=false;P.lad=false;P.ll=false;P.st=0;P.scd=0;P.inv=0;P.tr=0.35;
+  if(!keep){P.hp=P.hpm;P.en=P.enm;}
+  C.length=B.length=E.length=0;
+  Boss = R.boss ? {x:17*T,y:6*T,w:32,h:48,vx:0,vy:0,g:false,hp:60,hpm:60,t:0,atk:0,f:1,phase:0,animT:0,animI:0} : null;
+  bossScenePhase = R.boss ? 0 : 2;
+  bossSceneT = 0;
+  winT = 0;
+  for(const c0 of R.sp.c) C.push({k:c0.k,x:c0.x,y:c0.y,w:10,h:10,b:Math.random()*6.28});
+
+  // enemies (waterworks placeholders). Rooms can define R.sp.e = [{k,x,y},...]
+  const addE=(k,x,y)=>E.push({k,x,y,w:24,h:24,vx:(Math.random()<0.5?-60:60),vy:0,g:false,hp:3,t:0,f:1,shot:0.6+Math.random()*1.2});
+  if(R.sp && Array.isArray(R.sp.e)){
+    for(const e0 of R.sp.e){
+      addE(e0.k, e0.x, e0.y);
+    }
+  }
+
+  rn.textContent=`Room: ${R.id}`;
+  // sync music with room
+  applyMusic();
+}
+function go(next){ ri=next; R=ROOMS[ri]; resetRoom(true); }
+
+/* Collision */
+function move(ent,dt){
+  ent.wl=false; ent.wr=false;
+  ent.x+=ent.vx*dt;
+  let l=Math.floor(ent.x/T), r=Math.floor((ent.x+ent.w)/T), t0=Math.floor(ent.y/T), b0=Math.floor((ent.y+ent.h-1)/T);
+  if(ent.vx>0){for(let ty=t0;ty<=b0;ty++){if(solid(tAt(R.map,r,ty,ent))){ent.x=r*T-ent.w-.01;ent.vx=0;ent.wr=true;break}}}
+  else if(ent.vx<0){for(let ty=t0;ty<=b0;ty++){if(solid(tAt(R.map,l,ty,ent))){ent.x=(l+1)*T+.01;ent.vx=0;ent.wl=true;break}}}
+  ent.y+=ent.vy*dt; ent.g=false;
+  let l2=Math.floor(ent.x/T), r2=Math.floor((ent.x+ent.w)/T), t2=Math.floor(ent.y/T), b2=Math.floor((ent.y+ent.h)/T);
+  if(ent.vy>0){for(let tx=l2;tx<=r2;tx++){if(solid(tAt(R.map,tx,b2,ent))){ent.y=b2*T-ent.h-.01;ent.vy=0;ent.g=true;break}}}
+  else if(ent.vy<0){for(let tx=l2;tx<=r2;tx++){if(solid(tAt(R.map,tx,t2,ent))){ent.y=(t2+1)*T+.01;ent.vy=0;break}}}
+
+  // probe side walls even if vx==0 (for reliable wall-jumps)
+  const lP=Math.floor((ent.x-0.5)/T), rP=Math.floor((ent.x+ent.w+0.5)/T);
+  const tP=Math.floor(ent.y/T), bP=Math.floor((ent.y+ent.h-1)/T);
+  let wl=false, wr=false;
+  for(let ty=tP;ty<=bP;ty++){
+    if(solid(tAt(R.map,lP,ty,ent))) wl=true;
+    if(solid(tAt(R.map,rP,ty,ent))) wr=true;
+    if(wl&&wr) break;
+  }
+  ent.wl = ent.wl || wl;
+  ent.wr = ent.wr || wr;
+}
+function ladderTouch(ent){const cx=ent.x+ent.w/2,cy=ent.y+ent.h/2,tx=Math.floor(cx/T),ty=Math.floor(cy/T);return lad(tAt(R.map,tx,ty,ent));}
+function hazardTouch(ent){const cx=ent.x+ent.w/2,fy=ent.y+ent.h-1,tx=Math.floor(cx/T),ty=Math.floor(fy/T);return haz(tAt(R.map,tx,ty,ent));}
+function hit(a,b){return !(a.x+a.w<b.x||a.x>b.x+b.w||a.y+a.h<b.y||a.y>b.y+b.h);}
+
+
+/* Gameplay */
+function hurt(d,kn){ if(P.inv>0)return; P.hp=Math.max(0,P.hp-d); P.inv=.8; P.vx=kn; P.vy=-160; if(P.hp<=0){P.hp=P.hpm;P.en=P.enm;resetRoom(true);} }
+function shoot(){ if(P.st>0) return; if(P.scd>0||P.en<=0)return; P.scd=.18; P.en=Math.max(0,P.en-1); const bx=P.f==1?P.x+P.w+2:P.x-6, by=P.y+3; B.push({x:bx,y:by,w:6,h:3,vx:260*P.f,life:.9,enemy:false}); SFX.shoot(); }
+function slide(){ if(P.st>0||!P.g)return; P.st=.35; P.vx=220*P.f; SFX.slide(); }
+
+function uP(dt){
+  P.inv=Math.max(0,P.inv-dt); P.scd=Math.max(0,P.scd-dt); P.jg=Math.max(0,P.jg-dt); P.tr=Math.max(0,P.tr-dt); P.rcd=Math.max(0,P.rcd-dt); P.wj=Math.max(0,P.wj-dt);
+  const jp=wasPressed('jump');
+  let didJump=false;
+  const lh=ladderTouch(P);
+  if(P.tr>0 && lh){ P.lad=true; P.vx=0; P.vy=0; }
+  if(P.lad){ if(!lh&&!P.ll) P.lad=false; } else if(lh&&(isDown('up')||isDown('down'))){ P.lad=true; P.vx=0; P.vy=0; P.ll=true; }
+  if(P.ll) P.ll=false;
+
+  if(P.st>0){ P.st=Math.max(0,P.st-dt); P.vx=lerp(P.vx,0,2.5*dt); }
+  else{
+    const L=isDown('left'), Rr=isDown('right');
+    if(L&&!Rr){ P.vx-=RA*dt; P.f=-1; }
+    else if(Rr&&!L){ P.vx+=RA*dt; P.f=1; }
+    else{ const s=Math.sign(P.vx),m=Math.max(0,Math.abs(P.vx)-FR*dt); P.vx=m*s; }
+    P.vx=clamp(P.vx,-RM,RM);
+  }
+
+  if(P.lad){
+    const u=isDown('up'), d=isDown('down'); P.vy=u&&!d?-90:d&&!u?90:0; P.vx*=.4;
+    if(jp){ P.lad=false; P.vy=-JV; P.vx=110*P.f; didJump=true; SFX.jump(); }
+  } else {
+    if(P.g) P.jg=.08;
+    if(jp&&(P.g||P.jg>0)){ P.vy=-JV; P.g=false; P.jg=0; didJump=true; SFX.jump(); }
+        const jumpHeld=isDown('jump');
+    const grav = (P.vy<0 && !jumpHeld) ? (GR*2.4) : GR;
+    P.vy+=grav*dt; P.vy=Math.min(P.vy,480);
+  }
+
+  if(P.st<=0 && (wasPressed('shoot')||isDown('shoot'))) shoot();
+  if(wasPressed('slide')) slide();
+
+  move(P,dt);
+  if(P.wl||P.wr){ P.wt=0.14; P.wd=P.wl?1:-1; } else { P.wt=Math.max(0,P.wt-dt); }
+  if(jp && !didJump && !P.g && !P.lad && (P.wt>0)){
+    // wall jump: kick away from the wall we are touching
+    const dir = (P.wl?1:(P.wr?-1:P.wd||-1));
+    P.vy=-JV*0.95;
+    P.vx=260*dir;
+    P.f=dir;
+    P.wt=0;
+    P.wj=0.18;
+    SFX.jump();
+  }
+  if(hazardTouch(P)) hurt(1,-80*P.f);
+
+  const lockBoss = (R && R.boss && Boss && (Boss.hp>0) );
+
+if(!lockBoss && P.rcd<=0 && P.x+P.w>=W+2 && R.ex && R.ex.right!=null) {
+    const next = R.ex.right;
+    go(next);
+    P.rcd=0.35;
+    // entering a boss room with side walls? spawn just inside the wall
+    P.x = (R && R.boss) ? (T+2) : 2;
+    P.y = Math.min(P.y,H-P.h-6);
+  }
+if(!lockBoss && P.rcd<=0 && P.x<=-2 && R.ex && R.ex.left!=null) {
+    const next = R.ex.left;
+    go(next);
+    P.rcd=0.35;
+    P.x = (R && R.boss) ? (W - P.w - T - 2) : (W-P.w-2);
+    P.y = Math.min(P.y,H-P.h-6);
+  }
+if(!lockBoss && P.rcd<=0 && R.ex && R.ex.up!=null && P.lad && isDown('up') && P.y<=8) { go(R.ex.up); P.rcd=0.75; P.lad=false; P.y=H-P.h-64; P.vy=0; }
+if(!lockBoss && P.rcd<=0 && R.ex && R.ex.down!=null && P.lad && isDown('down') && P.y+P.h>=H-8) { go(R.ex.down); P.rcd=0.75; P.lad=false; P.y=64; P.vy=0; }
+}
+function uB(dt){
+  for(let i=B.length-1;i>=0;i--){
+    const b=B[i]; b.life-=dt; b.x+=b.vx*dt;
+    const tx=Math.floor((b.x+b.w/2)/T), ty=Math.floor((b.y+b.h/2)/T);
+    if(solid(tAt(R.map,tx,ty,b))) { SFX.hit(); B.splice(i,1); continue; }
+    // hit player
+    if(b.enemy && hit(b,P)){ SFX.hit(); P.hp=Math.max(0,P.hp-1); P.inv=0.6; B.splice(i,1); continue; }
+    // hit enemies
+    if(!b.enemy){
+      for(let j=E.length-1;j>=0;j--){
+        const e=E[j];
+        if(hit(b,e)){
+          SFX.hit();
+          e.hp-=1;
+          if(e.hp<=0){
+            if(Math.random()<0.5) C.push({k:Math.random()<0.6?'hp':'en',x:e.x+6,y:e.y+6,w:10,h:10,b:Math.random()*6.28});
+            E.splice(j,1);
+          }
+          B.splice(i,1);
+          break;
+        }
+      }
+      if(i>=B.length) continue;
+    }
+    // hit boss
+    if(!b.enemy && Boss && hit(b,Boss)){ SFX.hit(); Boss.hp=Math.max(0,Boss.hp-2); Boss.atk=0.15; if(Boss.hp<=0){ winT=3.0; applyMusic(); } B.splice(i,1); continue; }
+    if(b.life<=0||b.x<-30||b.x>W+30) B.splice(i,1);
+  }
+  P.en=clamp(P.en+dt*1.8,0,P.enm);
+}
+function uC(dt){
+  for(let i=C.length-1;i>=0;i--){
+    const cc=C[i]; cc.b+=dt*4;
+    const hb0={x:cc.x,y:cc.y+Math.sin(cc.b)*1.5,w:cc.w,h:cc.h};
+    if(over(P,hb0)){
+      if(cc.k=='hp') P.hp=clamp(P.hp+6,0,P.hpm);
+      else { P.enm=Math.min(20,P.enm+2); P.en=P.enm; }
+      C.splice(i,1);
+    }
+  }
+}
+
+function uE(dt){
+  for(let i=E.length-1;i>=0;i--){
+    const e=E[i]; e.t+=dt;
+    // gravity
+    e.vy += 520*dt;
+    // patrol AI
+    const f = (e.vx>=0)?1:-1; e.f=f;
+    // turn if hitting wall or stepping off ledge
+    const aheadX = e.x + (f===1? e.w+2 : -2);
+    const footY = e.y + e.h + 1;
+    const tx = Math.floor(aheadX/T), ty = Math.floor(footY/T);
+    const wallTx = Math.floor(aheadX/T), wallTy = Math.floor((e.y+e.h/2)/T);
+    const groundAhead = solid(tAt(R.map,tx,ty,e));
+    const wallAhead = solid(tAt(R.map,wallTx,wallTy,e));
+    if(!groundAhead || wallAhead) e.vx *= -1;
+    // mild tracking: if player is close, drift toward them
+    const dxTrack = (P.x - e.x);
+    if(Math.abs(dxTrack)<120) e.vx += (dxTrack>0?20:-20);
+    // clamp speed
+    e.vx = clamp(e.vx,-80,80);
+    // If player is nearby, some enemies get more aggressive
+    const dxP = (P.x+P.w/2) - (e.x+e.w/2);
+    const adx = Math.abs(dxP);
+
+    // Leech: hop toward player when close
+    if(e.k==='leech' && e.g && adx<110 && e.t>0.6){
+      e.vy = -220;
+      e.t = 0;
+    }
+
+    // Shooter types: gear + valve fire slow projectiles
+    e.shot -= dt;
+    const canShoot = (e.k==='gear' || e.k==='valve') && adx < 150 && Math.abs((P.y+P.h/2)-(e.y+e.h/2)) < 60;
+    if(canShoot && e.shot<=0){
+      e.shot = (e.k==='valve') ? 1.6 : 1.2;
+      const dir = dxP>=0 ? 1 : -1;
+      e.f = dir;
+      const bx = dir===1 ? (e.x+e.w+2) : (e.x-6);
+      const by = e.y + 10;
+      B.push({x:bx,y:by,w:6,h:3,vx:170*dir,life:1.4,enemy:true});
+      // tiny blip to telegraph (reuse shoot sound quietly)
+      try{ SFX.shoot(); }catch{}
+    }
+
+    move(e,dt);
+    // collide with player
+    if(over(P,e) && P.inv<=0){
+      SFX.hit();
+      P.hp=Math.max(0,P.hp-2);
+      P.inv=0.7;
+      // knockback
+      P.vx = (P.x<e.x?-160:160);
+      P.vy = -120;
+    }
+  }
+}
+
+/* Render */
+function bg(ts){
+  // base gradient
+  const grd=g.createLinearGradient(0,0,0,H);
+  grd.addColorStop(0,'#071a36'); grd.addColorStop(1,'#050e1d');
+  g.fillStyle=grd; g.fillRect(0,0,W,H);
+  g.imageSmoothingEnabled=false;
+
+  const isSky = R && (/Sky|Basin/.test(R.id));
+  if(isSky){
+    // bright sky band like MM2 outdoor
+    const sky=g.createLinearGradient(0,0,0,92);
+    sky.addColorStop(0,'#2aa7ff'); sky.addColorStop(1,'#0b4f9a');
+    g.fillStyle=sky; g.fillRect(0,0,W,92);
+
+    // clouds (chunky)
+    const cx=((ts*14)%64)|0;
+    g.fillStyle='rgba(255,255,255,.75)';
+    for(let i=-1;i<7;i++){
+      const x=i*84 - cx;
+      const y=18 + ((i&1)*8);
+      g.fillRect(x,y,34,8);
+      g.fillRect(x+10,y-6,22,8);
+      g.fillRect(x+18,y+6,26,8);
+    }
+
+    // distant mountains (dark brown silhouette)
+    g.fillStyle='rgba(20,10,6,.75)';
+    for(let i=0;i<12;i++){
+      const x=i*42 - ((ts*10)%42);
+      const h=18 + ((i*7)%16);
+      g.fillRect(x,72-h,48,h);
+    }
+  } else {
+    // cavern walls: stipple + vertical supports like the map
+    g.fillStyle='rgba(180,110,60,.10)';
+    for(let i=0;i<260;i++){
+      const xx=((i*29 + (ts*23|0))%W)|0;
+      const yy=((i*47 + (ts*17|0))%H)|0;
+      g.fillRect(xx,yy,1,1);
+      if((i&7)===0) g.fillRect(xx,yy,2,1);
+    }
+    // green “reinforcement” bands
+    g.fillStyle='rgba(70,150,70,.18)';
+    for(let i=0;i<6;i++){
+      const x=(i*88 + 40 + ((ts*6)%88))%W;
+      g.fillRect(x,18,10,H-36);
+    }
+  }
+
+  // subtle “pipe shadows” crosses
+  g.fillStyle='rgba(154,230,255,.08)';
+  const drift=(ts*8)%64;
+  for(let i=-1;i<7;i++){
+    const xx=(i*70-drift)|0;
+    g.fillRect(xx,10,10,H-20);
+    g.fillRect(xx-18,42+((i&1)*8),46,8);
+  }
+
+  // floor fog/dark
+  g.fillStyle='rgba(0,0,0,.22)'; g.fillRect(0,H-44,W,44);
+}
+
+function bossbg(ts){
+  // Full-screen AS/400 green-on-black scrolling text
+  g.fillStyle='#001007'; g.fillRect(0,0,W,H);
+  g.imageSmoothingEnabled=false;
+  g.font='12px ui-monospace, Menlo, Monaco, Consolas, monospace';
+  const chars='ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789$#@*+-=<>[]{}:/\\';
+  const cols=Math.ceil(W/10);
+  const rows=Math.ceil(H/14)+2;
+  const sy=(ts*60)%14;
+  for(let r=-2;r<rows;r++){
+    const y=r*14 - sy;
+    // deterministic-ish row seed
+    const seed=(r*97 + ((ts*2)|0)*13)>>>0;
+    let line='';
+    for(let c=0;c<cols;c++){
+      const v=((seed + c*1103515245 + 12345)>>>0);
+      line += chars[v%chars.length];
+    }
+    const glow = 0.35 + 0.25*Math.sin((r+ts)*0.6);
+    g.fillStyle=`rgba(120,255,140,${0.20+0.15*glow})`;
+    g.fillText(line,6,y);
+  }
+  // scanlines
+  g.strokeStyle='rgba(0,0,0,.18)';
+  for(let y=0;y<H;y+=2){g.beginPath();g.moveTo(0,y+.5);g.lineTo(W,y+.5);g.stroke();}
+}
+
+function tile(t,x,y){
+  if(!t) return;
+  if(t==1||t==4){
+    g.fillStyle='#1a3557'; g.fillRect(x,y,T,T);
+    g.fillStyle='rgba(255,255,255,.18)'; g.fillRect(x,y,T,2); g.fillRect(x,y,2,T);
+    g.fillStyle='rgba(0,0,0,.28)'; g.fillRect(x,y+T-2,T,2); g.fillRect(x+T-2,y,2,T);
+    g.fillStyle='rgba(255,255,255,.07)'; g.fillRect(x+4,y+5,1,1); g.fillRect(x+9,y+8,1,1); g.fillRect(x+12,y+4,1,1);
+    g.fillStyle='rgba(0,0,0,.16)'; g.fillRect(x+6,y+11,1,1); g.fillRect(x+11,y+10,1,1);
+    if(t==4){const gg=.5+.5*Math.sin(at*8); g.fillStyle=`rgba(154,230,255,${.35+.2*gg})`; g.fillRect(x+6,y+3,4,10); g.fillStyle='rgba(0,0,0,.35)'; g.fillRect(x+6,y+7,4,1);}
+    g.strokeStyle='rgba(0,0,0,.35)'; g.strokeRect(x+.5,y+.5,T-1,T-1);
+  } else if(t==2){
+    g.fillStyle='#0f2a45'; g.fillRect(x+6,y,4,T);
+    g.fillStyle='rgba(255,255,255,.20)'; g.fillRect(x+6,y,1,T); g.fillRect(x+9,y,1,T);
+    g.fillStyle='#7ad1ff'; g.fillRect(x+3,y+4,10,2); g.fillRect(x+3,y+10,10,2);
+    g.fillStyle='rgba(0,0,0,.35)'; g.fillRect(x+3,y+6,10,1); g.fillRect(x+3,y+12,10,1);
+  } else if(t==3){
+    const wv=.5+.5*Math.sin(at*5+(x+y)*.03);
+    g.fillStyle='#144cff'; g.fillRect(x,y,T,T);
+    g.fillStyle=`rgba(185,255,251,${.14+.12*wv})`; g.fillRect(x,y+9,T,2); g.fillRect(x+2+((wv*3)|0),y+6,5,2);
+    g.fillStyle='rgba(0,0,0,.22)'; g.fillRect(x,y+T-2,T,2);
+    g.strokeStyle='rgba(0,0,0,.30)'; g.strokeRect(x+.5,y+.5,T-1,T-1);
+  }
+}
+
+function drawPlayer(){
+  if(P.inv>0 && ((P.inv*30)|0)%2==0) return;
+  const flip = P.f===-1;
+
+  const onL = P.lad, sl = P.st>0, inAir = !P.g && !onL, moving = Math.abs(P.vx)>10;
+  const shootPose = P.scd > 0.12;
+
+  // choose action (same logic as before)
+  let a='idle';
+  const ladMove = onL && (isDown('up')||isDown('down'));
+  if(onL) a = ladMove ? 'climb' : 'ladder_idle';
+  else if(sl) a='slide';
+  else if(inAir && P.wj>0) a='walljump';
+  else if(inAir) a='jump';
+  else if(shootPose && moving) a='shoot_run';
+  else if(shootPose) a='shoot_stand';
+  else if(moving) a='run';
+  curAct=a;
+
+  const seq = FRAMES[a] || FRAMES.idle;
+  let i=0;
+  if(a==='run' || a==='shoot_run') i = ((at*12)|0) % seq.length;
+  else if(a==='climb'){
+    const mv = isDown('up')||isDown('down');
+    i = mv ? (((at*10)|0) % seq.length) : 0;
+  } else if(a==='shoot_stand'){
+    // subtle 4-frame "shoot" cycle when held
+    i = ((at*18)|0) % seq.length;
+  } else i = 0;
+
+  const [col,row] = seq[i];
+
+  // Foot anchor: use the player's bottom as the anchor point in world space.
+  // Pixel-perfect snapping: round the anchor to whole pixels.
+  const fx = Math.round(P.x + P.w/2);
+  const fy = Math.round(P.y + P.h + 1);
+
+  // Adaptive scale per animation (still anchored to the same "foot" pixel)
+  const sc = PLAYER_SCALE * (SCALE_BY_ACT[a] || 1);
+  setCameraTargetZoom(a);
+  const ok = spr(col,row,fx,fy,sc,flip);
+  if(ok) return;
+
+  // fallback block
+  g.fillStyle='#c7d6ff'; g.fillRect(P.x|0,P.y|0,P.w,P.h);
+}
+
+function uBoss(dt){
+  if(!Boss) return;
+
+  // Level complete countdown
+  if(Boss.hp<=0){
+    if(winT<=0) winT=2.5;
+    return;
+  }
+
+  // Boss entrance cutscene
+  if(R && R.boss && bossScenePhase<2){
+    bossSceneT += dt;
+    // freeze player during cutscene
+    P.vx=0; P.vy=0; P.st=0; P.scd=0;
+
+    const targetX = 14*T;
+    if(bossScenePhase==0){
+      // walk in from the right
+      Boss.f = -1;
+      Boss.vx = -55;
+      Boss.vy = 0;
+      // clamp so he doesn't collide weirdly with walls
+      Boss.x = Math.max(targetX, Boss.x + Boss.vx*dt);
+      if(Boss.x<=targetX+0.5){
+        Boss.x = targetX;
+        Boss.vx = 0;
+        bossScenePhase = 1;
+        bossSceneT = 0;
+      }
+    } else if(bossScenePhase==1){
+      Boss.vx = 0; Boss.vy = 0;
+      // allow skip with shoot/jump
+      if(bossSceneT>6.4 || wasPressed('shoot') || wasPressed('jump')){
+        bossScenePhase = 2;
+        bossSceneT = 0;
+      }
+    }
+    // keep boss planted on floor
+    Boss.y = 6*T;
+    return;
+  }
+
+  // Normal boss AI
+  Boss.t+=dt;
+  // smooth idle anim
+  Boss.animT = (Boss.animT||0) + dt;
+  if(Boss.animT>0.10){ Boss.animT=0; Boss.animI=(Boss.animI||0)+1; }
+  // face player
+  Boss.f = (P.x < Boss.x) ? -1 : 1;
+  // simple movement: pace + hop
+  const L=9*T, Rr=17*T;
+  if(Boss.x<L){Boss.vx=120;}
+  if(Boss.x>Rr){Boss.vx=-120;}
+  if(Math.abs(Boss.vx)<1) Boss.vx = 120*Boss.f;
+  // occasional hop
+  if(Boss.g && Boss.t>1.2){Boss.vy=-220; Boss.g=false;}
+  Boss.vy += 520*dt;
+  move(Boss,dt);
+
+  // periodic attack
+  if(Boss.atk>0) Boss.atk=Math.max(0,Boss.atk-dt);
+
+  if(Boss.t>1.2){
+    Boss.t=0;
+    // shoot 3 bubbles
+    const by=Boss.y+24;
+    const bx = Boss.f===1 ? Boss.x+Boss.w+2 : Boss.x-6;
+    for(let k=0;k<3;k++){
+      B.push({x:bx,y:by-k*6,w:6,h:3,vx:220*Boss.f,life:1.2,enemy:true});
+    }
+  }
+}
+function drawBoss(){
+  if(!Boss) return;
+  // Pick frame from boss sheet (6x4). Smooth ping-pong idle sequence.
+  let col=1, row=0;
+  if(Boss.hp<=0){ col=4; row=1; }
+  else if(Boss.atk>0){ col=0; row=1; }
+  else {
+    // dt-driven animation (less jerky than using global at)
+    const seq=[1,2,3,4,3,2];
+    Boss.animT = (Boss.animT||0) + (1/60); // will be incremented in frame below by dt; fallback
+    // we actually advance in frame() (see below) but keep safe
+    col = seq[(Boss.animI||0)%seq.length];
+  }
+  if(BS.ok){
+    const sx = col*BS.cellW, sy=row*BS.cellH;
+
+    // Draw boss with feet aligned to physics box bottom (prevents "inside floor" look)
+    const drawW = 128, drawH = 224; // art scale (kept from previous version)
+    const dx = Math.round(Boss.x + Boss.w/2 - drawW/2);
+    const dy = Math.round(Boss.y + Boss.h - drawH);
+
+    g.save();
+    g.imageSmoothingEnabled=false;
+    if(Boss.f===-1){
+      g.translate(dx + drawW, dy);
+      g.scale(-1,1);
+      g.drawImage(BS.img, sx, sy, BS.cellW, BS.cellH, 0, 0, drawW, drawH);
+    }else{
+      g.drawImage(BS.img, sx, sy, BS.cellW, BS.cellH, dx, dy, drawW, drawH);
+    }
+    g.restore();
+  }else{
+    g.fillStyle='#ff3c63'; g.fillRect(Boss.x,Boss.y,Boss.w,Boss.h);
+  }
+  // boss HP bar
+  if(R && R.boss){
+    const bw=200, bh=10, x= W/2-bw/2, y=10;
+    g.fillStyle='rgba(0,0,0,.4)'; g.fillRect(x,y,bw,bh);
+    g.fillStyle='#ff3c63'; g.fillRect(x,y,bw*(Boss.hp/Boss.hpm),bh);
+    g.strokeStyle='rgba(255,255,255,.35)'; g.strokeRect(x+.5,y+.5,bw-1,bh-1);
+  }
+}
+function drawEnt(){
+  // collectibles
+  for(const cc of C){
+    const yy=cc.y+Math.sin(cc.b)*1.5;
+    g.save(); g.imageSmoothingEnabled=false;
+    if(cc.k=='hp'){
+      // heart
+      if(GFX.heart && GFX.heart.complete){ g.drawImage(GFX.heart,cc.x,yy,16,16); } else {
+      // pixel heart
+      g.fillStyle='#ff3c63';
+      g.fillRect(cc.x+2,yy+2,2,2); g.fillRect(cc.x+6,yy+2,2,2);
+      g.fillRect(cc.x+1,yy+4,8,2);
+      g.fillRect(cc.x+2,yy+6,6,2);
+      g.fillRect(cc.x+4,yy+8,2,1);
+      }
+    } else {
+      // energy
+      if(GFX.energy && GFX.energy.complete){ g.drawImage(GFX.energy,cc.x,yy,16,16); } else {
+      // energy bolt
+      g.fillStyle='#36ff9b';
+      g.fillRect(cc.x+5,yy+1,2,3);
+      g.fillRect(cc.x+4,yy+4,4,2);
+      g.fillRect(cc.x+3,yy+6,4,2);
+      g.fillRect(cc.x+5,yy+8,2,2);
+      }
+    }
+    g.restore();
+  }
+
+  // enemies
+  for(const e of E){
+    const img = (e.k==='valve'?GFX.valve:(e.k==='leech'?GFX.leech:GFX.gear));
+    if(img && img.complete){
+      g.save(); g.imageSmoothingEnabled=false;
+      if(e.f===-1){ g.translate((e.x+e.w)|0, e.y|0); g.scale(-1,1); g.drawImage(img,0,0,e.w,e.h); }
+      else { g.drawImage(img,e.x|0,e.y|0,e.w,e.h); }
+      g.restore();
+    } else { g.fillStyle='#7fdcff'; g.fillRect(e.x|0,e.y|0,e.w,e.h); }
+  }
+  // bullets
+  for(const b of B){ g.fillStyle=b.enemy?'#58d2ff':'#b9fffb'; g.fillRect(b.x|0,b.y|0,b.w,b.h); }
+}
+
+ /* HUD */
+
+function hud(){
+  hb.style.width=`${clamp(P.hp/P.hpm*100,0,100)}%`;
+  eb.style.width=`${clamp(P.en/P.enm*100,0,100)}%`;
+  
+  const mm=Music.getMode(); ms.textContent=`Music: ${mm==='off'?'Off':(mm==='boss'?'Boss':'Stage')}`; hs.textContent= mm==='off' ? 'Press M to start music' : 'Press M to mute';
+}
+
+/* Main */
+
+function drawTitle(){
+  // background image
+  if (TITLE_BG && TITLE_BG.complete){
+    const iw = TITLE_BG.width, ih = TITLE_BG.height;
+    const scale = Math.max(W/iw, H/ih);
+    const dw = iw*scale, dh = ih*scale;
+    const dx = Math.round((W-dw)/2), dy = Math.round((H-dh)/2);
+    g.imageSmoothingEnabled = true;
+    g.drawImage(TITLE_BG, dx, dy, dw, dh);
+    g.imageSmoothingEnabled = false;
+    // dark overlay for readability
+    g.fillStyle = 'rgba(0,0,0,0.45)';
+    g.fillRect(0,0,W,H);
+  } else {
+    g.fillStyle='#050b16'; g.fillRect(0,0,W,H);
+  }
+
+  // title text
+  g.fillStyle='#e6f0ff';
+  g.font='28px system-ui, -apple-system, Segoe UI, Roboto, Arial';
+  g.textAlign='center';
+  g.fillText('MurkoMan', W/2, 64);
+
+  g.font='14px system-ui, -apple-system, Segoe UI, Roboto, Arial';
+  g.fillStyle='rgba(230,240,255,0.85)';
+  g.fillText('Press SPACE to start', W/2, 92);
+
+  g.textAlign='left';
+}
+
+function draw(ts){
+  (R.boss?bossbg:bg)(ts);
+  beginWorld();
+  for(let y=0;y<R.map.r;y++)for(let x0=0;x0<R.map.c;x0++){ tile(R.map.t[y*R.map.c+x0],x0*T,y*T); }
+  drawEnt(); drawBoss(); drawPlayer();
+  endWorld();
+
+  // Boss entrance cutscene overlay handled below
+  if(R.boss && (winT>0 || (Boss && Boss.hp<=0))){
+    g.save();
+    g.globalAlpha=0.75;
+    g.fillStyle='#001018'; g.fillRect(0,0,W,H);
+    g.globalAlpha=1;
+    g.fillStyle='#b6ffcc'; g.font='18px monospace';
+    g.fillText('BOSS DEFEATED', 14, 40);
+    g.font='12px monospace';
+    g.fillText('LEVEL COMPLETE', 14, 60);
+    g.restore();
+  }
+
+  if(R.boss && bossScenePhase<2){
+    g.save();
+    // dialogue box
+    g.fillStyle='rgba(0,0,0,.65)';
+    g.fillRect(12,H-56,W-24,44);
+    g.strokeStyle='rgba(120,255,140,.6)';
+    g.strokeRect(12.5,H-55.5,W-25,43);
+    g.fillStyle='#b6ffcc';
+    g.font='12px monospace';
+    const line1 = (bossScenePhase===0) ? '...SYSTEM HUM INTENSIFIES...' : 'PUMP-KING: "NO FLOW WITHOUT CONTROL."';
+    const line2 = (bossScenePhase===0) ? 'INTRUDER DETECTED' : 'PUMP-KING: "BEGIN SEIZURE OF POWER."';
+    // Slower typewriter reveal for dialogue (phase 1)
+    let show1=line1, show2=line2;
+    if(bossScenePhase===1){
+      const cps = 14; // characters per second (slower = more readable)
+      const all = line1 + '\n' + line2;
+      const n = Math.max(0, Math.floor(bossSceneT * cps));
+      const s = all.slice(0, n);
+      const parts = s.split('\n');
+      show1 = parts[0] || '';
+      show2 = parts[1] || '';
+    }
+    g.fillText(show1, 20, H-38);
+    if(show2) g.fillText(show2, 20, H-22);
+    g.restore();
+  }
+
+  if(paused){
+    g.save();
+    g.globalAlpha=0.7;
+    g.fillStyle='#000'; g.fillRect(0,0,W,H);
+    g.globalAlpha=1;
+    g.fillStyle='#d7e2ff';
+    g.font='18px monospace';
+    g.fillText('PAUSED', 120, 92);
+    g.font='10px monospace';
+    g.fillText('Press Esc to resume', 96, 110);
+    g.restore();
+  }
+
+  hud();
+}
+
+let last=performance.now();
+function frame(now){
+  const dt=Math.min(.033,(now-last)/1000); last=now; at+=dt;
+  // Title screen loop (no gameplay updates)
+  if(gameState==='title'){
+    drawTitle(now/1000);
+    requestAnimationFrame(frame);
+    return;
+  }
+  if(!paused){
+    // Level complete countdown
+    if(winT>0){
+      winT=Math.max(0, winT-dt);
+      // freeze during win message
+      P.vx=0; P.vy=0; P.st=0;
+      if(winT===0){
+        // 🔔 Notify parent window AFTER win screen finishes
+        if(!window.__bossCompleteSent){
+          window.__bossCompleteSent = true;
+          window.parent.postMessage({ type: 'complete' }, '*');
+        }
+
+        // return to start room
+        ri=0; R=ROOMS[ri];
+        resetRoom(true);
+      }
+    } else if(R.boss && Boss && Boss.hp<=0){
+      // safety: trigger win if not already
+      winT=2.5;
+    } else {
+      // During the boss entrance, freeze gameplay updates (prevents shooting / rapid-fire glitches)
+      if(R && R.boss && bossScenePhase<2){
+        uBoss(dt);
+      } else {
+        uP(dt); uB(dt); uC(dt); uE(dt); uBoss(dt);
+      }
+    }
+  }
+  updateCamera(dt);
+
+  draw(now/1000);
+  requestAnimationFrame(frame);
+}
+
+function canvasToGameXY(ev){
+  const r=c.getBoundingClientRect();
+  const sx=W/r.width, sy=H/r.height;
+  return {x:(ev.clientX-r.left)*sx, y:(ev.clientY-r.top)*sy};
+}
+
+resetRoom(true);
+// start on title screen
+paused=false;
+gameState='title';
+applyMusic();
+requestAnimationFrame(frame);
+})();</script></body></html>
